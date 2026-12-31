@@ -47,6 +47,12 @@ const settings = phoenix.settings.define({
     description: "Upload unmodified animated files whenever they fit Discord's size limits",
     default: true,
   },
+  cloneEmbeddedGifs: {
+    type: "switch",
+    title: "Clone embedded GIFs",
+    description: "Show clone actions for gifv embeds, GIF links, and GIF attachments",
+    default: true,
+  },
   preferredGuildId: {
     type: "text",
     title: "Preferred server ID",
@@ -499,6 +505,230 @@ function messageSources(message) {
   return sources;
 }
 
+function stripUrlQuery(rawUrl) {
+  return String(rawUrl).trim().replace(/[.,!?;:]+$/, "").split(/[?#]/)[0];
+}
+
+function isVideoUrl(rawUrl) {
+  return /\.(?:mp4|webm|mov|m4v)$/i.test(stripUrlQuery(rawUrl));
+}
+
+function isGifUrl(rawUrl) {
+  return /\.gif$/i.test(stripUrlQuery(rawUrl));
+}
+
+function isImageUrl(rawUrl) {
+  return /\.(?:gif|apng|png|webp|jpe?g)$/i.test(stripUrlQuery(rawUrl));
+}
+
+function isDiscordProxyUrl(rawUrl) {
+  return /^https?:\/\/(?:media\.discordapp\.net|images-ext-\d+\.discordapp\.net)\//i.test(rawUrl);
+}
+
+function isNonMediaGifPage(rawUrl) {
+  return /\/(?:wiki|blob)\//i.test(stripUrlQuery(rawUrl));
+}
+
+function safeDecode(text) {
+  try {
+    return decodeURIComponent(text);
+  } catch {
+    return text;
+  }
+}
+
+function stripTrailingDigits(slug) {
+  const idx = slug.lastIndexOf("-");
+  if (idx === -1) return slug;
+  return /^\d+$/.test(slug.slice(idx + 1)) ? slug.slice(0, idx) : slug;
+}
+
+function deriveMediaName(pageUrl, mediaUrl, fallbackLabel, forSticker) {
+  let raw = "";
+  const candidates = [pageUrl, mediaUrl];
+  for (let i = 0; i < candidates.length && !raw; i++) {
+    const u = candidates[i];
+    if (typeof u !== "string" || !u) continue;
+    const base = stripUrlQuery(u);
+    const m = /^https?:\/\/(?:www\.)?(klipy\.com|tenor\.com|giphy\.com)\/(gifs|view)\/([^/?#]+)/i.exec(base);
+    if (m) {
+      const host = m[1].toLowerCase();
+      const slug = safeDecode(m[3]);
+      if (host === "tenor.com") raw = stripTrailingDigits(slug).replace(/-gif$/i, "");
+      else if (host === "klipy.com") raw = stripTrailingDigits(slug);
+      else if (host === "giphy.com") {
+        const dash = slug.lastIndexOf("-");
+        raw = dash > 0 ? slug.slice(0, dash) : slug;
+      }
+      break;
+    }
+  }
+  if (!raw && typeof mediaUrl === "string" && mediaUrl) {
+    const base = stripUrlQuery(mediaUrl);
+    const slash = base.lastIndexOf("/");
+    const file = slash >= 0 ? base.slice(slash + 1) : base;
+    const stem = safeDecode(file).replace(/\.(?:gif|apng|png|webp|jpe?g)$/i, "");
+    if (stem && !/^https?$/i.test(stem)) raw = stem;
+  }
+  if (!raw && typeof fallbackLabel === "string") {
+    const label = fallbackLabel.trim();
+    if (label && !/^https?:\/\//i.test(label)) raw = label.replace(/\.(?:gif|apng|png|webp|jpe?g)$/i, "");
+  }
+  raw = (raw || "gif").trim();
+  if (forSticker) return sanitizeStickerName(raw.replace(/[-_]+/g, " ").replace(/\s+/g, " "));
+  return sanitizeEmojiName(raw.replace(/[-\s]+/g, "_"));
+}
+
+function addCandidate(list, seen, rawUrl, tier) {
+  if (typeof rawUrl !== "string") return;
+  const url = rawUrl.trim();
+  if (!/^https?:\/\//i.test(url) || seen.has(url)) return;
+  if (isVideoUrl(url) || isNonMediaGifPage(url)) return;
+  if (parseCdnAsset(url, "")) return;
+  seen.add(url);
+  list.push({ url, tier });
+}
+
+function collectEmbedMediaCandidates(embed) {
+  const ranked = [];
+  const seen = new Set();
+  let hasVideoUrl = false;
+  const fields = [embed.image, embed.thumbnail, embed.video];
+
+  for (let i = 0; i < fields.length; i++) {
+    const f = fields[i];
+    if (!f || typeof f !== "object") continue;
+    const urls = [f.url, f.proxy_url];
+    for (let u = 0; u < urls.length; u++) {
+      const url = urls[u];
+      if (typeof url !== "string" || !/^https?:\/\//i.test(url)) continue;
+      if (isVideoUrl(url)) {
+        hasVideoUrl = true;
+        continue;
+      }
+      if (parseCdnAsset(url, "")) continue;
+      const isProxy = isDiscordProxyUrl(url);
+      if (isGifUrl(url)) {
+        addCandidate(ranked, seen, url, isProxy ? 1 : 0);
+      } else if (i < 2 && (isImageUrl(url) || isProxy)) {
+        addCandidate(ranked, seen, url, 2);
+      }
+    }
+  }
+
+  if (typeof embed.url === "string" && isGifUrl(embed.url) && !isNonMediaGifPage(embed.url)) {
+    addCandidate(ranked, seen, embed.url, isDiscordProxyUrl(embed.url) ? 1 : 0);
+  }
+
+  ranked.sort(function (a, b) { return a.tier - b.tier; });
+  return {
+    candidates: ranked.map(function (r) { return r.url; }),
+    hasVideoUrl,
+  };
+}
+
+function extractMessageMedia(message) {
+  if (!message || !settings.cloneEmbeddedGifs) return [];
+  const out = [];
+  const seenKeys = new Set();
+  const seenUrls = new Set();
+
+  const addMedia = function (pageUrl, candidates, label, hasVideoOnly) {
+    const first = candidates[0] || pageUrl || "";
+    if (!first) return;
+    const key = stripUrlQuery(pageUrl || first).toLowerCase();
+    if (seenKeys.has(key)) return;
+    for (let i = 0; i < candidates.length; i++) {
+      if (seenUrls.has(stripUrlQuery(candidates[i]).toLowerCase())) return;
+    }
+    seenKeys.add(key);
+    for (let i = 0; i < candidates.length; i++) seenUrls.add(stripUrlQuery(candidates[i]).toLowerCase());
+    out.push({
+      isMedia: true,
+      id: "media:" + key,
+      name: deriveMediaName(pageUrl, first, label, false),
+      stickerName: deriveMediaName(pageUrl, first, label, true),
+      animated: true,
+      format_type: STICKER_FORMAT.GIF,
+      candidates,
+      hasVideoOnly: Boolean(hasVideoOnly),
+    });
+  };
+
+  const sources = messageSources(message);
+  for (let s = 0; s < sources.length; s++) {
+    const src = sources[s];
+    if (Array.isArray(src.embeds)) {
+      for (let i = 0; i < src.embeds.length; i++) {
+        const e = src.embeds[i];
+        if (!e || typeof e !== "object") continue;
+        const type = typeof e.type === "string" ? e.type.toLowerCase() : "";
+        const { candidates, hasVideoUrl } = collectEmbedMediaCandidates(e);
+        const embedHasGif =
+          (typeof e.url === "string" && isGifUrl(e.url) && !isNonMediaGifPage(e.url) && !parseCdnAsset(e.url, "")) ||
+          candidates.some(isGifUrl);
+        if (type === "gifv" || (type === "image" && embedHasGif)) {
+          if (candidates.length > 0 || hasVideoUrl) {
+            addMedia(e.url || "", candidates, e.title || "", hasVideoUrl);
+          }
+        }
+      }
+    }
+
+    if (Array.isArray(src.attachments)) {
+      for (let i = 0; i < src.attachments.length; i++) {
+        const att = src.attachments[i];
+        if (!att || typeof att !== "object") continue;
+        const ct = typeof att.content_type === "string" ? att.content_type.toLowerCase() : "";
+        const name = typeof att.filename === "string" ? att.filename : "";
+        const url = typeof att.url === "string" ? att.url : "";
+        const proxy = typeof att.proxy_url === "string" ? att.proxy_url : "";
+        const isGif = ct.indexOf("image/gif") === 0 || isGifUrl(url) || isGifUrl(proxy) || /\.gif$/i.test(name);
+        if (!isGif) continue;
+        const ranked = [];
+        const seen = new Set();
+        addCandidate(ranked, seen, url, 0);
+        addCandidate(ranked, seen, proxy, 1);
+        if (ranked.length > 0) {
+          addMedia(url || proxy, ranked.map(function (r) { return r.url; }), name, false);
+        }
+      }
+    }
+  }
+
+  for (let s = 0; s < sources.length; s++) {
+    const src = sources[s];
+    const texts = [];
+    if (typeof src.content === "string") texts.push(src.content);
+    if (Array.isArray(src.embeds)) {
+      for (let i = 0; i < src.embeds.length; i++) {
+        if (src.embeds[i] && typeof src.embeds[i].description === "string") {
+          texts.push(src.embeds[i].description);
+        }
+      }
+    }
+    for (let t = 0; t < texts.length; t++) {
+      const text = texts[t];
+      const mdRe = /\[([^\]\n]{1,64})\]\((https?:\/\/[^\s)<>]+)\)/g;
+      let m;
+      while ((m = mdRe.exec(text)) !== null) {
+        const cleaned = m[2].trim().replace(/[.,!?;:]+$/, "");
+        if (isGifUrl(cleaned) && !isNonMediaGifPage(cleaned) && !parseCdnAsset(cleaned, "")) {
+          addMedia(cleaned, [cleaned], m[1], false);
+        }
+      }
+      const urlRe = /https?:\/\/[^\s)>\]"']+/gi;
+      while ((m = urlRe.exec(text)) !== null) {
+        const cleaned = m[0].trim().replace(/[.,!?;:]+$/, "");
+        if (isGifUrl(cleaned) && !isNonMediaGifPage(cleaned) && !parseCdnAsset(cleaned, "")) {
+          addMedia(cleaned, [cleaned], "", false);
+        }
+      }
+    }
+  }
+  return out;
+}
+
 function extractMessageEmojis(message) {
   if (!message) return [];
   const out = [];
@@ -547,6 +777,8 @@ function extractMessageEmojis(message) {
     if (typeof src.content === "string") collectCdnAssetsFromText(src.content, "emoji", addAsset);
     collectCdnAssetsFromEmbeds(src.embeds, "emoji", addAsset);
   }
+  const media = extractMessageMedia(message);
+  for (let i = 0; i < media.length; i++) add(media[i]);
   return out;
 }
 
@@ -556,6 +788,21 @@ function extractMessageStickers(message) {
   const seen = new Set();
   const add = function (s) {
     if (!s || !s.id) return;
+    if (s.isMedia) {
+      if (seen.has(s.id)) return;
+      seen.add(s.id);
+      out.push({
+        isMedia: true,
+        id: s.id,
+        name: s.stickerName || s.name,
+        format_type: STICKER_FORMAT.GIF,
+        description: null,
+        tags: undefined,
+        candidates: s.candidates,
+        hasVideoOnly: s.hasVideoOnly,
+      });
+      return;
+    }
     const fmt = Number(s.format_type);
     if (fmt === STICKER_FORMAT.LOTTIE) return;
     if (fmt !== STICKER_FORMAT.PNG && fmt !== STICKER_FORMAT.APNG && fmt !== STICKER_FORMAT.GIF) return;
@@ -600,6 +847,8 @@ function extractMessageStickers(message) {
     if (typeof src.content === "string") collectCdnAssetsFromText(src.content, "sticker", addAsset);
     collectCdnAssetsFromEmbeds(src.embeds, "sticker", addAsset);
   }
+  const media = extractMessageMedia(message);
+  for (let i = 0; i < media.length; i++) add(media[i]);
   return out;
 }
 
@@ -760,6 +1009,85 @@ async function downloadSticker(sticker) {
 
   if (staticFallback) {
     return { bytes: staticFallback.bytes, format: staticFallback.format, animationLost: true, resized: staticFallback.resized, originalSize };
+  }
+  throw new Error(lastError);
+}
+
+async function downloadMedia(item, maxBytes, isSticker) {
+  if (!item.candidates || item.candidates.length === 0) {
+    throw new Error(
+      item.hasVideoOnly
+        ? "This GIF embed only provides a video (MP4/WebM), not a GIF file."
+        : "No downloadable image URL found in this embed."
+    );
+  }
+
+  let staticFallback = null;
+  let lastError = "Failed to download embedded GIF.";
+  let oversizedBytes = null;
+  let unsupportedMime = null;
+
+  for (let i = 0; i < item.candidates.length; i++) {
+    const res = await fetchBytes(item.candidates[i]);
+    if (res.ok === false) {
+      lastError = res.error;
+      continue;
+    }
+    const format = detectImageFormat(res.bytes);
+    if (!format) {
+      lastError = "Unrecognized image format.";
+      continue;
+    }
+    const allowed = isSticker
+      ? format.mime === "image/png" || format.mime === "image/gif"
+      : format.mime === "image/png" || format.mime === "image/gif" || format.mime === "image/jpeg";
+    if (!allowed) {
+      unsupportedMime = format.mime;
+      continue;
+    }
+    if (res.bytes.length > maxBytes) {
+      if (oversizedBytes === null || res.bytes.length < oversizedBytes) oversizedBytes = res.bytes.length;
+      continue;
+    }
+    if (format.animated || !settings.preserveAnimated) {
+      return {
+        bytes: res.bytes,
+        format,
+        downgraded: false,
+        resized: false,
+        animationLost: false,
+        staticOnly: false,
+        hasVideoOnly: item.hasVideoOnly,
+        originalSize: res.bytes.length,
+      };
+    }
+    if (!staticFallback) {
+      staticFallback = { bytes: res.bytes, format, originalSize: res.bytes.length };
+    }
+  }
+
+  if (staticFallback) {
+    return {
+      bytes: staticFallback.bytes,
+      format: staticFallback.format,
+      downgraded: false,
+      resized: false,
+      animationLost: false,
+      staticOnly: true,
+      hasVideoOnly: item.hasVideoOnly,
+      originalSize: staticFallback.originalSize,
+    };
+  }
+  if (oversizedBytes !== null) {
+    throw new Error(
+      "Embedded GIF exceeds " + formatBytes(maxBytes) + " (" + formatBytes(oversizedBytes) + ")."
+    );
+  }
+  if (unsupportedMime) {
+    throw new Error(
+      "This embed only provides " + unsupportedMime + ", which Discord does not accept for " +
+      (isSticker ? "stickers." : "emojis.")
+    );
   }
   throw new Error(lastError);
 }
@@ -1231,7 +1559,9 @@ async function cloneEmoji(ctx) {
   if (!chosen) return;
 
   toast("Downloading :" + chosen.name + ":…");
-  const asset = await downloadEmoji(chosen);
+  const asset = chosen.isMedia
+    ? await downloadMedia(chosen, MAX_EMOJI_BYTES, false)
+    : await downloadEmoji(chosen);
   const slotKind = asset.format.animated ? "animated-emoji" : "static-emoji";
 
   const guilds = await fetchEligibleGuilds();
@@ -1268,7 +1598,15 @@ async function cloneEmoji(ctx) {
 
     const notes = [];
     if (baseName !== clean) notes.push("Note: renamed to avoid conflict with an existing emoji.");
-    if (asset.downgraded && asset.originalSize !== null) notes.push("Resized from " + formatBytes(asset.originalSize) + " to fit 256 KiB.");
+    if (asset.staticOnly) {
+      notes.push(
+        asset.hasVideoOnly
+          ? "Warning: only a static preview was available (source embed uses video/MP4)."
+          : "Warning: only a static image was available from this link."
+      );
+    } else if (asset.downgraded && asset.originalSize !== null) {
+      notes.push("Resized from " + formatBytes(asset.originalSize) + " to fit 256 KiB.");
+    }
 
     const conf = await confirmName({
       isSticker: false,
@@ -1321,12 +1659,14 @@ async function cloneSticker(ctx) {
   if (!picked) return;
 
   toast('Downloading sticker "' + picked.name + '"…');
-  const meta = await fetchStickerMeta(picked);
+  const meta = picked.isMedia ? picked : await fetchStickerMeta(picked);
   if (meta.format_type === STICKER_FORMAT.LOTTIE) {
     notify("Cannot Clone Sticker", "Lottie stickers cannot be cloned.", true);
     return;
   }
-  const asset = await downloadSticker(meta);
+  const asset = picked.isMedia
+    ? await downloadMedia(picked, MAX_STICKER_BYTES, true)
+    : await downloadSticker(meta);
 
   const guilds = await fetchEligibleGuilds();
   if (guilds.length === 0) {
@@ -1358,8 +1698,17 @@ async function cloneSticker(ctx) {
 
     const notes = [];
     if (baseName !== clean) notes.push("Note: renamed to avoid conflict with an existing sticker.");
-    if (asset.animationLost) notes.push("Warning: Discord returned a static PNG when resizing to fit 512 KiB.");
-    else if (asset.resized && asset.originalSize !== null) notes.push("Resized from " + formatBytes(asset.originalSize) + " to fit 512 KiB.");
+    if (asset.staticOnly) {
+      notes.push(
+        asset.hasVideoOnly
+          ? "Warning: only a static preview was available (source embed uses video/MP4)."
+          : "Warning: only a static image was available from this link."
+      );
+    } else if (asset.animationLost) {
+      notes.push("Warning: Discord returned a static PNG when resizing to fit 512 KiB.");
+    } else if (asset.resized && asset.originalSize !== null) {
+      notes.push("Resized from " + formatBytes(asset.originalSize) + " to fit 512 KiB.");
+    }
 
     const conf = await confirmName({
       isSticker: true,

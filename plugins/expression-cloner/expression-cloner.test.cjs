@@ -1315,5 +1315,241 @@ test("Android falls back to choose() when openSheet throws or returns null", asy
   }
 });
 
+test("detects Klipy/Tenor/Giphy gifv embeds, GIF image embeds, attachments, and links while ignoring rich previews and wiki pages", () => {
+  const h = createHarness({ platform: "android" });
+  const emojiAct = h.getAction("Clone Emoji");
+  const stickerAct = h.getAction("Clone Sticker");
+
+  const positives = [
+    {
+      content: "[]\n(https://klipy.com/gifs/lovekisscherishhug-member)",
+      embeds: [{
+        type: "gifv",
+        url: "https://klipy.com/gifs/lovekisscherishhug-member",
+        thumbnail: { url: "https://static.klipy.com/ii/abc/12/34/xyz.gif" },
+        video: { url: "https://static.klipy.com/ii/abc/12/34/xyz.mp4" },
+      }],
+    },
+    {
+      content: "https://tenor.com/view/cat-jam-gif-123456",
+      embeds: [{
+        type: "gifv",
+        url: "https://tenor.com/view/cat-jam-gif-123456",
+        video: { url: "https://media.tenor.com/abc/cat-jam.mp4" },
+      }],
+    },
+    {
+      content: "",
+      embeds: [{
+        type: "image",
+        url: "https://example.com/spin.gif",
+        image: { url: "https://example.com/spin.gif" },
+      }],
+    },
+    {
+      content: "",
+      attachments: [{ id: "1", filename: "wave.gif", content_type: "image/gif", url: "https://cdn.discordapp.com/attachments/1/2/wave.gif" }],
+    },
+    { content: "check https://example.com/party.gif?size=full" },
+  ];
+  for (const msg of positives) {
+    assert.strictEqual(emojiAct.visible({ message: msg }), true, `emoji visible=true for ${JSON.stringify(msg)}`);
+    assert.strictEqual(stickerAct.visible({ message: msg }), true, `sticker visible=true for ${JSON.stringify(msg)}`);
+  }
+
+  const negatives = [
+    { content: "https://example.com/page", embeds: [{ type: "rich", url: "https://example.com/page", thumbnail: { url: "https://example.com/og.png" } }] },
+    { content: "https://en.wikipedia.org/wiki/File:Spin.gif" },
+    { content: "https://github.com/org/repo/blob/main/demo.gif" },
+  ];
+  for (const msg of negatives) {
+    assert.strictEqual(emojiAct.visible({ message: msg }), false, `emoji visible=false for ${JSON.stringify(msg)}`);
+    assert.strictEqual(stickerAct.visible({ message: msg }), false, `sticker visible=false for ${JSON.stringify(msg)}`);
+  }
+
+  const hOff = createHarness({ platform: "android", settings: { cloneEmbeddedGifs: false } });
+  assert.strictEqual(hOff.getAction("Clone Emoji").visible({ message: positives[0] }), false);
+  assert.strictEqual(hOff.getAction("Clone Sticker").visible({ message: positives[0] }), false);
+});
+
+test("clones Klipy gifv embed as emoji and sticker using GIF proxy fallback without calling GET /stickers/{id}", async () => {
+  const gif = makeGifBytes("GIF89a", [0x01, 0x02, 0x03, 0x04, 0x3B]);
+  const klipyMsg = {
+    content: "[]\n(https://klipy.com/gifs/lovekisscherishhug-member)",
+    embeds: [{
+      type: "gifv",
+      url: "https://klipy.com/gifs/lovekisscherishhug-member",
+      thumbnail: {
+        url: "https://static.klipy.com/ii/abc/12/34/xyz.gif",
+        proxy_url: "https://images-ext-1.discordapp.net/external/tok/https/static.klipy.com/ii/abc/12/34/xyz.gif",
+      },
+      video: { url: "https://static.klipy.com/ii/abc/12/34/xyz.mp4" },
+    }],
+  };
+
+  // Emoji clone falls back from 403 origin to Discord proxy_url and preserves GIF bytes.
+  const fetched = [];
+  const hEmoji = createHarness({
+    platform: "android",
+    chooseQueue: [0, 0],
+    fetch: async (url) => {
+      fetched.push(url);
+      if (url.startsWith("https://static.klipy.com/")) return makeResponse(403, "blocked");
+      return makeResponse(200, gif, "image/gif");
+    },
+    discordGet: async (urlPath) => {
+      if (urlPath === "/users/@me/guilds") return makeResponse(200, [{ id: "1", name: "G", owner: true, permissions: "0" }]);
+      if (urlPath === "/guilds/1") return makeResponse(200, { id: "1", name: "G", premium_tier: 0, features: [], emojis: [], stickers: [] });
+      throw new Error("unexpected GET " + urlPath);
+    },
+  });
+  hEmoji.getAction("Clone Emoji").onPress({ message: klipyMsg });
+  await hEmoji.waitForIdle();
+
+  assert.equal(fetched[0], "https://static.klipy.com/ii/abc/12/34/xyz.gif");
+  assert.equal(fetched[1], "https://images-ext-1.discordapp.net/external/tok/https/static.klipy.com/ii/abc/12/34/xyz.gif");
+  const emojiPost = hEmoji.rec.discordCalls.find((c) => c.method === "POST");
+  assert.equal(emojiPost.path, "/guilds/1/emojis");
+  assert.equal(emojiPost.body.name, "lovekisscherishhug_member");
+  assert.equal(emojiPost.body.image, "data:image/gif;base64," + Buffer.from(gif).toString("base64"));
+
+  // Sticker clone skips GET /stickers/... and uploads multipart GIF with space-separated name.
+  let stickerPost = null;
+  const hSticker = createHarness({
+    platform: "android",
+    chooseQueue: [0, 0],
+    fetch: async () => makeResponse(200, gif, "image/gif"),
+    discordGet: async (urlPath) => {
+      if (urlPath === "/users/@me/guilds") return makeResponse(200, [{ id: "1", name: "G", owner: true, permissions: "0" }]);
+      if (urlPath === "/guilds/1") return makeResponse(200, { id: "1", name: "G", premium_tier: 0, features: [], emojis: [], stickers: [] });
+      throw new Error("unexpected GET " + urlPath);
+    },
+    discordPost: async (urlPath, body, init) => {
+      stickerPost = { urlPath, body, init };
+      return makeResponse(201, { id: "900" });
+    },
+  });
+  hSticker.getAction("Clone Sticker").onPress({ message: klipyMsg });
+  await hSticker.waitForIdle();
+
+  assert.ok(stickerPost);
+  assert.equal(hSticker.rec.discordCalls.some((c) => c.path.startsWith("/stickers/")), false);
+  const parts = parseMultipart(stickerPost.body, stickerPost.init.headers["Content-Type"]);
+  assert.equal(parts.find((p) => p.name === "name").text, "lovekisscherishhug member");
+  assert.equal(parts.find((p) => p.name === "file").filename, "sticker.gif");
+  assert.deepEqual(parts.find((p) => p.name === "file").payload, gif);
+});
+
+test("embedded GIF handles video-only, static preview warning, WebP rejection, and oversized GIF errors", async () => {
+  // 1. Video-only gifv embed (no thumbnail/image) -> clear MP4/WebM error.
+  const hVid = createHarness({ platform: "android" });
+  hVid.getAction("Clone Emoji").onPress({
+    message: { embeds: [{ type: "gifv", url: "https://klipy.com/gifs/only-mp4", video: { url: "https://static.klipy.com/x.mp4" } }] },
+  });
+  await hVid.waitForIdle();
+  assert.match(hVid.rec.notifications[0].body, /MP4\/WebM/i);
+
+  // 2. gifv with static PNG thumbnail + MP4 video -> warns before cloning.
+  const staticPng = makePngBytes({ animated: false });
+  const hStatic = createHarness({
+    platform: "android",
+    chooseQueue: [0, 1], // pick guild, then cancel at confirmation
+    fetch: async () => makeResponse(200, staticPng, "image/png"),
+    discordGet: async (urlPath) => {
+      if (urlPath === "/users/@me/guilds") return makeResponse(200, [{ id: "1", name: "G", owner: true, permissions: "0" }]);
+      if (urlPath === "/guilds/1") return makeResponse(200, { id: "1", name: "G", premium_tier: 0, features: [], emojis: [], stickers: [] });
+      throw new Error("unexpected GET " + urlPath);
+    },
+  });
+  hStatic.getAction("Clone Emoji").onPress({
+    message: {
+      embeds: [{
+        type: "gifv",
+        url: "https://tenor.com/view/test-gif-123",
+        thumbnail: { url: "https://media.tenor.com/abc/still.png" },
+        video: { url: "https://media.tenor.com/abc/clip.mp4" },
+      }],
+    },
+  });
+  await hStatic.waitForIdle();
+  assert.match(hStatic.rec.chooseCalls[1].message, /static preview/i);
+  assert.equal(hStatic.rec.discordCalls.filter((c) => c.method === "POST").length, 0);
+
+  // 3. WebP-only gifv thumbnail -> rejected cleanly.
+  const webp = makeWebpBytes({ animated: true });
+  const hWebp = createHarness({
+    platform: "android",
+    fetch: async () => makeResponse(200, webp, "image/webp"),
+  });
+  hWebp.getAction("Clone Sticker").onPress({
+    message: {
+      embeds: [{
+        type: "gifv",
+        url: "https://giphy.com/gifs/cool-wave-abc123",
+        thumbnail: { url: "https://media.giphy.com/media/abc123/giphy.webp" },
+      }],
+    },
+  });
+  await hWebp.waitForIdle();
+  assert.match(hWebp.rec.notifications[0].body, /image\/webp/i);
+
+  // 4. Oversized GIF (>256 KiB for emoji) -> clear size error.
+  const bigGif = makeGifBytes("GIF89a", new Array(270 * 1024).fill(1));
+  const hBig = createHarness({
+    platform: "android",
+    fetch: async () => makeResponse(200, bigGif, "image/gif"),
+  });
+  hBig.getAction("Clone Emoji").onPress({
+    message: { content: "https://example.com/huge.gif" },
+  });
+  await hBig.waitForIdle();
+  assert.match(hBig.rec.notifications[0].body, /exceeds 256\.0 KiB/i);
+});
+
+test("deduplicates direct GIF link when auto-embedded and clones GIF attachments", async () => {
+  const gif = makeGifBytes("GIF89a", [0x09, 0x08, 0x07, 0x3B]);
+  const h = createHarness({
+    platform: "android",
+    chooseQueue: [0, 0], // no pickEmoji prompt because embed + text URL deduped to 1 item
+    fetch: async () => makeResponse(200, gif, "image/gif"),
+    discordGet: async (urlPath) => {
+      if (urlPath === "/users/@me/guilds") return makeResponse(200, [{ id: "1", name: "G", owner: true, permissions: "0" }]);
+      if (urlPath === "/guilds/1") return makeResponse(200, { id: "1", name: "G", premium_tier: 0, features: [], emojis: [], stickers: [] });
+      throw new Error("unexpected GET " + urlPath);
+    },
+  });
+  h.getAction("Clone Emoji").onPress({
+    message: {
+      content: "https://example.com/cat.gif?v=1",
+      embeds: [{ type: "image", url: "https://example.com/cat.gif", thumbnail: { url: "https://example.com/cat.gif" } }],
+    },
+  });
+  await h.waitForIdle();
+  assert.equal(h.rec.chooseCalls[0].title, "Clone emoji to which server?");
+  const post = h.rec.discordCalls.find((c) => c.method === "POST");
+  assert.equal(post.body.name, "cat");
+
+  // Attachment GIF
+  const hAtt = createHarness({
+    platform: "android",
+    chooseQueue: [0, 0],
+    fetch: async () => makeResponse(200, gif, "image/gif"),
+    discordGet: async (urlPath) => {
+      if (urlPath === "/users/@me/guilds") return makeResponse(200, [{ id: "1", name: "G", owner: true, permissions: "0" }]);
+      if (urlPath === "/guilds/1") return makeResponse(200, { id: "1", name: "G", premium_tier: 0, features: [], emojis: [], stickers: [] });
+      throw new Error("unexpected GET " + urlPath);
+    },
+  });
+  hAtt.getAction("Clone Emoji").onPress({
+    message: {
+      content: "",
+      attachments: [{ id: "5", filename: "cute-cat.gif", content_type: "image/gif", url: "https://cdn.discordapp.com/attachments/1/2/cute-cat.gif?ex=1" }],
+    },
+  });
+  await hAtt.waitForIdle();
+  assert.equal(hAtt.rec.discordCalls.find((c) => c.method === "POST").body.name, "cute_cat");
+});
+
+
 
 
