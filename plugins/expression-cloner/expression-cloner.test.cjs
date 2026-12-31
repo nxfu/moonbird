@@ -865,3 +865,159 @@ test("desktop falls back to choose() when showFloatingPanel throws, and onUnload
   assert.strictEqual(closed, true);
 });
 
+test("detects and clones emoji and sticker CDN links from content, markdown, embeds, and proxy URLs", async () => {
+  const h = createHarness({ platform: "android" });
+  const emojiAct = h.getAction("Clone Emoji");
+  const stickerAct = h.getAction("Clone Sticker");
+
+  // Sticker CDN links (bare, media proxy, markdown, angle brackets, images-ext proxy, embed-only)
+  const stickerMsgs = [
+    { content: "https://cdn.discordapp.com/stickers/123456789012345678.png?size=160&name=cat" },
+    { content: "https://media.discordapp.net/stickers/123456789012345678.gif?size=160" },
+    { content: "[hi sticker](https://cdn.discordapp.com/stickers/123456789012345678.webp?size=160)" },
+    { content: "<https://media.discordapp.net/stickers/123456789012345678.png.>" },
+    { content: "https://images-ext-1.discordapp.net/external/abc123/https/media.discordapp.net/stickers/123456789012345678.png?size=160" },
+    { content: "", embeds: [{ type: "image", thumbnail: { url: "https://media.discordapp.net/stickers/123456789012345678.png?size=160" } }] },
+    { content: "", embeds: [{ title: "My Sticker", image: { proxy_url: "https://cdn.discordapp.com/stickers/123456789012345678.gif" } }] },
+    { content: "", message_snapshots: [{ message: { content: "https://media.discordapp.net/stickers/123456789012345678.png" } }] },
+  ];
+  for (const msg of stickerMsgs) {
+    assert.strictEqual(stickerAct.visible({ message: msg }), true, `sticker visible=true for ${JSON.stringify(msg)}`);
+    assert.strictEqual(emojiAct.visible({ message: msg }), false, `emoji visible=false for sticker link ${JSON.stringify(msg)}`);
+  }
+
+  // Emoji CDN links (embed-only, markdown label, images-ext proxy, cdn.discord.com)
+  const emojiMsgs = [
+    { content: "[:spin_cat:](https://cdn.discordapp.com/emojis/987654321098765432.webp?size=48&lossless=true)" },
+    { content: "https://images-ext-2.discordapp.net/external/xyz/https/cdn.discordapp.com/emojis/987654321098765432.gif?size=48" },
+    { content: "https://cdn.discord.com/emojis/987654321098765432.png?size=64" },
+    { content: "", embeds: [{ image: { url: "https://media.discordapp.net/emojis/987654321098765432.webp?size=48&animated=1" } }] },
+  ];
+  for (const msg of emojiMsgs) {
+    assert.strictEqual(emojiAct.visible({ message: msg }), true, `emoji visible=true for ${JSON.stringify(msg)}`);
+    assert.strictEqual(stickerAct.visible({ message: msg }), false, `sticker visible=false for emoji link ${JSON.stringify(msg)}`);
+  }
+
+  // Lottie .json link must remain excluded
+  assert.strictEqual(
+    stickerAct.visible({ message: { content: "https://cdn.discordapp.com/stickers/123456789012345678.json" } }),
+    false
+  );
+});
+
+test("ambiguous .webp emoji link probes .gif first and preserves animation when animated", async () => {
+  const gif = makeGifBytes("GIF89a", [1, 2, 3, 4, 0x3B]);
+  const urls = [];
+  const h = createHarness({
+    platform: "android",
+    chooseQueue: [0, 0],
+    fetch: async (url) => {
+      urls.push(url);
+      if (url.endsWith(".gif?quality=lossless")) return makeResponse(200, gif, "image/gif");
+      return makeResponse(404, "missing");
+    },
+    discordGet: async (urlPath) => {
+      if (urlPath === "/users/@me/guilds") return makeResponse(200, [{ id: "1", name: "G", owner: true, permissions: "0" }]);
+      if (urlPath === "/guilds/1") return makeResponse(200, { id: "1", name: "G", premium_tier: 0, features: [], emojis: [], stickers: [] });
+      throw new Error("unexpected GET " + urlPath);
+    },
+  });
+
+  h.getAction("Clone Emoji").onPress({
+    message: { content: "[:bongo_cat:](https://cdn.discordapp.com/emojis/123456789012345678.webp?size=48&lossless=true)" },
+  });
+  await h.waitForIdle();
+
+  assert.equal(urls[0], "https://cdn.discordapp.com/emojis/123456789012345678.gif?quality=lossless");
+  const post = h.rec.discordCalls.find((c) => c.method === "POST");
+  assert.equal(post.body.name, "bongo_cat");
+  assert.equal(post.body.image, "data:image/gif;base64," + Buffer.from(gif).toString("base64"));
+});
+
+test("ambiguous .webp static emoji falls back to .png when .gif returns 415", async () => {
+  const png = makePngBytes({ animated: false });
+  const urls = [];
+  const h = createHarness({
+    platform: "android",
+    chooseQueue: [0, 0],
+    fetch: async (url) => {
+      urls.push(url);
+      if (url.includes(".gif")) return makeResponse(415, "unsupported");
+      return makeResponse(200, png, "image/png");
+    },
+    discordGet: async (urlPath) => {
+      if (urlPath === "/users/@me/guilds") return makeResponse(200, [{ id: "1", name: "G", owner: true, permissions: "0" }]);
+      if (urlPath === "/guilds/1") return makeResponse(200, { id: "1", name: "G", premium_tier: 0, features: [], emojis: [], stickers: [] });
+      throw new Error("unexpected GET " + urlPath);
+    },
+  });
+
+  h.getAction("Clone Emoji").onPress({
+    message: { content: "https://cdn.discordapp.com/emojis/123456789012345678.webp?size=48&name=still_cat" },
+  });
+  await h.waitForIdle();
+
+  assert.equal(urls[0], "https://cdn.discordapp.com/emojis/123456789012345678.gif?quality=lossless");
+  assert.equal(urls[1], "https://cdn.discordapp.com/emojis/123456789012345678.png?quality=lossless");
+  const post = h.rec.discordCalls.find((c) => c.method === "POST");
+  assert.equal(post.body.name, "still_cat");
+  assert.equal(post.body.image, "data:image/png;base64," + Buffer.from(png).toString("base64"));
+});
+
+test("clones sticker from CDN markdown link with fallback extension and rejects Lottie metadata", async () => {
+  const gif = makeGifBytes("GIF89a", [0x01, 0x02, 0x03, 0x3B]);
+  let posted = null;
+
+  // 1. .webp sticker link whose metadata returns 403 and .png returns 404 -> falls back to .gif
+  const h1 = createHarness({
+    platform: "android",
+    chooseQueue: [0, 0],
+    fetch: async (url) => {
+      if (url.includes(".gif")) return makeResponse(200, gif, "image/gif");
+      return makeResponse(404, "not png");
+    },
+    discordGet: async (urlPath) => {
+      if (urlPath === "/stickers/777777777777777777") return makeResponse(403, { message: "forbidden" });
+      if (urlPath === "/users/@me/guilds") return makeResponse(200, [{ id: "1", name: "G", owner: true, permissions: "0" }]);
+      if (urlPath === "/guilds/1") return makeResponse(200, { id: "1", name: "G", premium_tier: 0, features: [], emojis: [], stickers: [] });
+      throw new Error("unexpected GET " + urlPath);
+    },
+    discordPost: async (urlPath, body, init) => {
+      posted = { urlPath, body, init };
+      return makeResponse(201, { id: "501" });
+    },
+  });
+
+  h1.getAction("Clone Sticker").onPress({
+    message: { content: "[Party Sticker](https://media.discordapp.net/stickers/777777777777777777.webp?size=160)" },
+  });
+  await h1.waitForIdle();
+
+  assert.ok(posted);
+  const parts = parseMultipart(posted.body, posted.init.headers["Content-Type"]);
+  const byName = Object.fromEntries(parts.map((p) => [p.name, p]));
+  assert.equal(byName.name.text, "Party Sticker");
+  assert.equal(byName.file.filename, "sticker.gif");
+  assert.deepEqual(byName.file.payload, gif);
+
+  // 2. Link points to a Lottie sticker discovered via GET /stickers/{id} -> rejected cleanly
+  const h2 = createHarness({
+    platform: "android",
+    discordGet: async (urlPath) => {
+      if (urlPath === "/stickers/888888888888888888") {
+        return makeResponse(200, { id: "888888888888888888", name: "Vec", format_type: 3 });
+      }
+      throw new Error("unexpected GET " + urlPath);
+    },
+  });
+
+  h2.getAction("Clone Sticker").onPress({
+    message: { content: "https://media.discordapp.net/stickers/888888888888888888.png?size=160" },
+  });
+  await h2.waitForIdle();
+
+  assert.equal(h2.rec.fetchCalls.length, 0);
+  assert.match(h2.rec.notifications[0].body, /Lottie/i);
+});
+
+

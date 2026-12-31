@@ -1,5 +1,5 @@
 // @description Clone custom emojis and stickers from message menus, preserving animated GIF/APNG.
-// @version 1.0.0
+// @version 1.0.1
 // @author nxfu
 // @permissions discord http
 
@@ -431,24 +431,72 @@ function uniqueName(baseName, existingNames, isSticker) {
   return baseName;
 }
 
-function extractEmojisFromText(content) {
-  const out = [];
-  if (!content) return out;
-  const tagRe = /<(a)?:([a-zA-Z0-9_]{2,32})(?:~\d+)?:(\d+)>/g;
+function parseCdnAsset(rawUrl, linkLabel) {
+  if (typeof rawUrl !== "string") return null;
+  const cleaned = rawUrl.trim().replace(/[.,!?;:]+$/, "");
+  const m = /^https?:\/\/(?:(?:cdn|media)\.discord(?:app)?\.(?:com|net)|images-ext-\d+\.discordapp\.net\/external\/[^/]+\/https?\/(?:cdn|media)\.discord(?:app)?\.(?:com|net))\/(emojis|stickers)\/(\d{5,22})\.(png|apng|gif|webp|jpe?g)(?:\?([^#]*))?(?:#.*)?$/i.exec(cleaned);
+  if (!m) return null;
+  const kind = m[1].toLowerCase() === "stickers" ? "sticker" : "emoji";
+  const ext = m[3].toLowerCase();
+  const query = m[4] || "";
+  const qName = queryParam(query, "name");
+  const qAnim = (queryParam(query, "animated") || "").toLowerCase();
+  const qFmt = (queryParam(query, "format") || "").toLowerCase();
+  const animated = ext === "gif" || ext === "apng" || qFmt === "gif" || qAnim === "true" || qAnim === "1";
+  const label = typeof linkLabel === "string" ? linkLabel.trim().replace(/^:+|:+$/g, "") : "";
+  const usableLabel = label && !/^https?:\/\//i.test(label) ? label : "";
+  return { kind, id: m[2], ext, animated, rawName: qName || usableLabel || "" };
+}
+
+function collectCdnAssetsFromText(content, targetKind, onAsset) {
+  if (!content) return;
+  const mdRe = /\[([^\]\n]{1,64})\]\((https?:\/\/[^\s)<>]+)\)/g;
   let m;
-  while ((m = tagRe.exec(content)) !== null) {
-    out.push({ id: m[3], name: m[2], animated: m[1] === "a" });
+  while ((m = mdRe.exec(content)) !== null) {
+    const asset = parseCdnAsset(m[2], m[1]);
+    if (asset && asset.kind === targetKind) onAsset(asset);
   }
-  const urlRe = /https?:\/\/(?:cdn\.discordapp\.com|media\.discordapp\.net)\/emojis\/(\d+)\.(\w+)(?:\?([^\s)>\]"']*))?/gi;
+  const urlRe = /https?:\/\/[^\s)>\]"']+/gi;
   while ((m = urlRe.exec(content)) !== null) {
-    const query = m[3] || "";
-    out.push({
-      id: m[1],
-      name: sanitizeEmojiName(queryParam(query, "name") || "emoji"),
-      animated: m[2].toLowerCase() === "gif" || queryParam(query, "animated") === "true",
-    });
+    const asset = parseCdnAsset(m[0], "");
+    if (asset && asset.kind === targetKind) onAsset(asset);
   }
-  return out;
+}
+
+function collectCdnAssetsFromEmbeds(embeds, targetKind, onAsset) {
+  if (!Array.isArray(embeds)) return;
+  for (let i = 0; i < embeds.length; i++) {
+    const e = embeds[i];
+    if (!e || typeof e !== "object") continue;
+    const label = typeof e.title === "string" ? e.title : "";
+    const urls = [
+      e.url,
+      e.image && e.image.url,
+      e.image && e.image.proxy_url,
+      e.thumbnail && e.thumbnail.url,
+      e.thumbnail && e.thumbnail.proxy_url,
+      e.video && e.video.url,
+      e.video && e.video.proxy_url,
+    ];
+    for (let u = 0; u < urls.length; u++) {
+      const asset = parseCdnAsset(urls[u], label);
+      if (asset && asset.kind === targetKind) onAsset(asset);
+    }
+    if (typeof e.description === "string") {
+      collectCdnAssetsFromText(e.description, targetKind, onAsset);
+    }
+  }
+}
+
+function messageSources(message) {
+  const sources = [message];
+  if (Array.isArray(message.message_snapshots)) {
+    for (let i = 0; i < message.message_snapshots.length; i++) {
+      const snap = message.message_snapshots[i] && message.message_snapshots[i].message;
+      if (snap) sources.push(snap);
+    }
+  }
+  return sources;
 }
 
 function extractMessageEmojis(message) {
@@ -460,20 +508,26 @@ function extractMessageEmojis(message) {
     seen.add(item.id);
     out.push(item);
   };
+  const addAsset = function (a) {
+    add({
+      id: a.id,
+      name: sanitizeEmojiName(a.rawName || "emoji"),
+      animated: a.animated,
+      fromLink: true,
+      linkExt: a.ext,
+    });
+  };
 
-  const sources = [message];
-  if (Array.isArray(message.message_snapshots)) {
-    for (let i = 0; i < message.message_snapshots.length; i++) {
-      const snap = message.message_snapshots[i] && message.message_snapshots[i].message;
-      if (snap) sources.push(snap);
-    }
-  }
-
+  const sources = messageSources(message);
+  // Prefer native custom emoji tags and reactions before falling back to CDN links/embeds.
   for (let s = 0; s < sources.length; s++) {
     const src = sources[s];
     if (typeof src.content === "string") {
-      const found = extractEmojisFromText(src.content);
-      for (let i = 0; i < found.length; i++) add(found[i]);
+      const tagRe = /<(a)?:([a-zA-Z0-9_]{2,32})(?:~\d+)?:(\d+)>/g;
+      let m;
+      while ((m = tagRe.exec(src.content)) !== null) {
+        add({ id: m[3], name: m[2], animated: m[1] === "a" });
+      }
     }
     if (Array.isArray(src.reactions)) {
       for (let i = 0; i < src.reactions.length; i++) {
@@ -487,6 +541,11 @@ function extractMessageEmojis(message) {
         }
       }
     }
+  }
+  for (let s = 0; s < sources.length; s++) {
+    const src = sources[s];
+    if (typeof src.content === "string") collectCdnAssetsFromText(src.content, "emoji", addAsset);
+    collectCdnAssetsFromEmbeds(src.embeds, "emoji", addAsset);
   }
   return out;
 }
@@ -509,18 +568,37 @@ function extractMessageStickers(message) {
       format_type: fmt,
       description: typeof s.description === "string" ? s.description : null,
       tags: typeof s.tags === "string" ? s.tags : undefined,
+      fromLink: s.fromLink === true,
+      linkExt: s.linkExt,
     });
   };
-  const scan = function (src) {
-    if (!src) return;
+  const addAsset = function (a) {
+    const fmt = a.ext === "gif"
+      ? STICKER_FORMAT.GIF
+      : a.ext === "apng" || a.animated
+      ? STICKER_FORMAT.APNG
+      : STICKER_FORMAT.PNG;
+    add({
+      id: a.id,
+      name: sanitizeStickerName(a.rawName || "sticker"),
+      format_type: fmt,
+      description: null,
+      tags: undefined,
+      fromLink: true,
+      linkExt: a.ext,
+    });
+  };
+
+  const sources = messageSources(message);
+  for (let s = 0; s < sources.length; s++) {
+    const src = sources[s];
     if (Array.isArray(src.stickers)) for (let i = 0; i < src.stickers.length; i++) add(src.stickers[i]);
     if (Array.isArray(src.sticker_items)) for (let i = 0; i < src.sticker_items.length; i++) add(src.sticker_items[i]);
-  };
-  scan(message);
-  if (Array.isArray(message.message_snapshots)) {
-    for (let i = 0; i < message.message_snapshots.length; i++) {
-      scan(message.message_snapshots[i] && message.message_snapshots[i].message);
-    }
+  }
+  for (let s = 0; s < sources.length; s++) {
+    const src = sources[s];
+    if (typeof src.content === "string") collectCdnAssetsFromText(src.content, "sticker", addAsset);
+    collectCdnAssetsFromEmbeds(src.embeds, "sticker", addAsset);
   }
   return out;
 }
@@ -576,86 +654,108 @@ function sizesFrom(allSizes, start) {
   return out.length > 0 ? out : allSizes.slice();
 }
 
+function emojiUrls(id, ext, sizes) {
+  const urls = ["https://cdn.discordapp.com/emojis/" + id + "." + ext + "?quality=lossless"];
+  for (let i = 0; i < sizes.length; i++) {
+    urls.push("https://cdn.discordapp.com/emojis/" + id + "." + ext + "?size=" + sizes[i] + "&quality=lossless");
+  }
+  return urls;
+}
+
 async function downloadEmoji(emoji) {
   const wantAnim = emoji.animated && settings.preserveAnimated;
-  const ext = wantAnim ? "gif" : "png";
+  const probeGif = Boolean(emoji.fromLink && !emoji.animated && emoji.linkExt === "webp" && settings.preserveAnimated);
   const sizes = sizesFrom(EMOJI_SIZES, Number(settings.emojiFallbackSize) || 128);
-  const urls = ["https://cdn.discordapp.com/emojis/" + emoji.id + "." + ext + "?quality=lossless"];
-  for (let i = 0; i < sizes.length; i++) {
-    urls.push("https://cdn.discordapp.com/emojis/" + emoji.id + "." + ext + "?size=" + sizes[i] + "&quality=lossless");
-  }
+  const exts = wantAnim ? ["gif", "png"] : probeGif ? ["gif", "png"] : ["png"];
 
   let originalSize = null;
   let lastError = "Failed to download emoji image.";
-  for (let i = 0; i < urls.length; i++) {
-    const res = await fetchBytes(urls[i]);
-    if (res.ok === false) {
-      lastError = res.error;
-      continue;
+  for (let e = 0; e < exts.length; e++) {
+    const ext = exts[e];
+    const urls = emojiUrls(emoji.id, ext, sizes);
+    for (let i = 0; i < urls.length; i++) {
+      const res = await fetchBytes(urls[i]);
+      if (res.ok === false) {
+        lastError = res.error;
+        // If .gif is unsupported/missing on this ID, switch to .png immediately.
+        if (i === 0 && ext === "gif" && e + 1 < exts.length) break;
+        continue;
+      }
+      if (originalSize === null) originalSize = res.bytes.length;
+      const format = detectImageFormat(res.bytes);
+      if (!format) {
+        lastError = "Unrecognized emoji image format.";
+        continue;
+      }
+      if (format.mime !== "image/png" && format.mime !== "image/gif" && format.mime !== "image/jpeg") {
+        lastError = "Unsupported emoji format: " + format.mime;
+        continue;
+      }
+      if (res.bytes.length <= MAX_EMOJI_BYTES) {
+        return { bytes: res.bytes, format, downgraded: i > 0, originalSize };
+      }
+      lastError = "Emoji exceeds 256 KiB (" + formatBytes(res.bytes.length) + ").";
     }
-    if (i === 0) originalSize = res.bytes.length;
-    const format = detectImageFormat(res.bytes);
-    if (!format) {
-      lastError = "Unrecognized emoji image format.";
-      continue;
-    }
-    if (format.mime !== "image/png" && format.mime !== "image/gif" && format.mime !== "image/jpeg") {
-      lastError = "Unsupported emoji format: " + format.mime;
-      continue;
-    }
-    if (res.bytes.length <= MAX_EMOJI_BYTES) {
-      return { bytes: res.bytes, format, downgraded: i > 0, originalSize };
-    }
-    lastError = "Emoji exceeds 256 KiB (" + formatBytes(res.bytes.length) + ").";
   }
   throw new Error(lastError);
+}
+
+function stickerUrls(id, ext, wantAnim) {
+  const urls = ["https://cdn.discordapp.com/stickers/" + id + "." + ext];
+  for (let i = 0; i < STICKER_SIZES.length; i++) {
+    urls.push(
+      "https://media.discordapp.net/stickers/" + id + "." + ext +
+      "?size=" + STICKER_SIZES[i] + "&lossless=true" + (wantAnim ? "&animated=true" : "")
+    );
+  }
+  return urls;
 }
 
 // Fetch raw cdn.discordapp.com first so Discord's media proxy doesn't strip APNG frames.
 async function downloadSticker(sticker) {
   const isGif = sticker.format_type === STICKER_FORMAT.GIF;
   const isApng = sticker.format_type === STICKER_FORMAT.APNG;
-  const ext = isGif ? "gif" : "png";
+  const primaryExt = isGif ? "gif" : "png";
   const wantAnim = (isGif || isApng) && settings.preserveAnimated;
-
-  const urls = ["https://cdn.discordapp.com/stickers/" + sticker.id + "." + ext];
-  for (let i = 0; i < STICKER_SIZES.length; i++) {
-    urls.push(
-      "https://media.discordapp.net/stickers/" + sticker.id + "." + ext +
-      "?size=" + STICKER_SIZES[i] + "&lossless=true" + (wantAnim ? "&animated=true" : "")
-    );
-  }
+  const exts = sticker.fromLink ? [primaryExt, primaryExt === "gif" ? "png" : "gif"] : [primaryExt];
 
   let originalSize = null;
   let lastError = "Failed to download sticker image.";
   let staticFallback = null;
 
-  for (let i = 0; i < urls.length; i++) {
-    const res = await fetchBytes(urls[i]);
-    if (res.ok === false) {
-      lastError = res.error;
-      continue;
+  for (let e = 0; e < exts.length; e++) {
+    const ext = exts[e];
+    const urls = stickerUrls(sticker.id, ext, wantAnim || ext === "gif");
+    let gotAnyBytes = false;
+    for (let i = 0; i < urls.length; i++) {
+      const res = await fetchBytes(urls[i]);
+      if (res.ok === false) {
+        lastError = res.error;
+        continue;
+      }
+      gotAnyBytes = true;
+      if (originalSize === null) originalSize = res.bytes.length;
+      const format = detectImageFormat(res.bytes);
+      if (!format) {
+        lastError = "Unrecognized sticker image format.";
+        continue;
+      }
+      if (format.mime !== "image/png" && format.mime !== "image/gif") {
+        lastError = "Unsupported sticker format: " + format.mime;
+        continue;
+      }
+      if (res.bytes.length > MAX_STICKER_BYTES) {
+        lastError = "Sticker exceeds 512 KiB (" + formatBytes(res.bytes.length) + ").";
+        continue;
+      }
+      if (!wantAnim || format.animated) {
+        return { bytes: res.bytes, format, animationLost: false, resized: i > 0, originalSize };
+      }
+      if (!staticFallback) {
+        staticFallback = { bytes: res.bytes, format, resized: i > 0 };
+      }
     }
-    if (i === 0) originalSize = res.bytes.length;
-    const format = detectImageFormat(res.bytes);
-    if (!format) {
-      lastError = "Unrecognized sticker image format.";
-      continue;
-    }
-    if (format.mime !== "image/png" && format.mime !== "image/gif") {
-      lastError = "Unsupported sticker format: " + format.mime;
-      continue;
-    }
-    if (res.bytes.length > MAX_STICKER_BYTES) {
-      lastError = "Sticker exceeds 512 KiB (" + formatBytes(res.bytes.length) + ").";
-      continue;
-    }
-    if (!wantAnim || format.animated) {
-      return { bytes: res.bytes, format, animationLost: false, resized: i > 0, originalSize };
-    }
-    if (!staticFallback) {
-      staticFallback = { bytes: res.bytes, format, resized: i > 0 };
-    }
+    if (gotAnyBytes) break;
   }
 
   if (staticFallback) {
@@ -676,6 +776,7 @@ async function fetchStickerMeta(sticker) {
       format_type: Number(full.format_type || sticker.format_type),
       description: typeof full.description === "string" ? full.description : sticker.description,
       tags: typeof full.tags === "string" ? full.tags : sticker.tags,
+      fromLink: false,
     };
   } catch (err) {
     phoenix.log.warn("[expression-cloner] GET /stickers/" + sticker.id + ":", errMsg(err));
@@ -1015,6 +1116,10 @@ async function cloneSticker(ctx) {
 
   toast('Downloading sticker "' + picked.name + '"…');
   const meta = await fetchStickerMeta(picked);
+  if (meta.format_type === STICKER_FORMAT.LOTTIE) {
+    notify("Cannot Clone Sticker", "Lottie stickers cannot be cloned.", true);
+    return;
+  }
   const asset = await downloadSticker(meta);
 
   const guilds = await fetchEligibleGuilds();
