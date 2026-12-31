@@ -1,7 +1,7 @@
 // @description Clone custom emojis and stickers from message menus, preserving animated GIF/APNG.
-// @version 1.0.1
+// @version 1.1.0
 // @author nxfu
-// @permissions discord http
+// @permissions discord http hooks
 
 "use strict";
 
@@ -62,7 +62,7 @@ const settings = phoenix.settings.define({
   customNextName: {
     type: "text",
     title: "Custom name override",
-    description: "Optional custom name offered in the Android confirmation sheet",
+    description: "Optional fallback name when inline editing isn't available",
     default: "",
   },
   defaultStickerTags: {
@@ -952,6 +952,196 @@ function confirmDesktop(opts) {
   });
 }
 
+const NAME_INPUT_AID = "moonbird-expression-name-input";
+const MOBILE_FIRST_NODE_ID = 0x58000000;
+
+function eventText(payload) {
+  if (typeof payload === "string") return payload;
+  if (payload && typeof payload === "object" && typeof payload.text === "string") return payload.text;
+  return null;
+}
+
+function sheetLabel(text, size, weight, color) {
+  return {
+    kind: "text",
+    props: {
+      text: String(text),
+      color,
+      fontSize: size,
+      fontWeight: weight,
+      lineHeight: size + 6,
+    },
+  };
+}
+
+function sheetButton(label, bg, onPress) {
+  return {
+    kind: "view",
+    props: {
+      background: bg,
+      radius: 10,
+      padding: [14, 10, 14, 10],
+      align: "center",
+      justify: "center",
+      role: "button",
+      accessibilityLabel: label,
+    },
+    children: [sheetLabel(label, 14, 600, 0xFFF6F6F7)],
+    onPress,
+  };
+}
+
+// Uses openSheet + onEvent(changeText/submit) so Android users can rename in place.
+// emit_seen doesn't register mounted accessibilityIds in mirror, so match node >= 0x58000000 too.
+function confirmAndroidSheet(opts) {
+  return new Promise(function (resolve) {
+    let settled = false;
+    let draft = opts.initialName;
+    let sheet = null;
+    let offChange = null;
+    let offSubmit = null;
+
+    function finish(result, close) {
+      if (settled) return;
+      settled = true;
+      activeClose = null;
+      if (offChange) {
+        try { offChange(); } catch {}
+        offChange = null;
+      }
+      if (offSubmit) {
+        try { offSubmit(); } catch {}
+        offSubmit = null;
+      }
+      if (close && sheet) {
+        try { sheet(); } catch {}
+      }
+      sheet = null;
+      resolve(result);
+    }
+
+    function matchesInput(ev) {
+      if (!ev) return false;
+      if (ev.accessibilityId === NAME_INPUT_AID) return true;
+      return !ev.accessibilityId && typeof ev.node === "number" && ev.node >= MOBILE_FIRST_NODE_ID;
+    }
+
+    function buildTree(errorText) {
+      const rules = opts.isSticker ? "2–30 characters." : "2–32 letters, digits, or underscores.";
+      const kids = [
+        sheetLabel(opts.title, 18, 700, 0xFFF6F6F7),
+        sheetLabel(opts.summaryLines.join("\n"), 13, 400, 0xFF949BA4),
+        sheetLabel(opts.isSticker ? "Sticker name" : "Emoji name", 13, 600, 0xFFF6F6F7),
+        {
+          kind: "view",
+          props: {
+            width: "fill",
+            background: 0xFF1E1F22,
+            borderColor: errorText ? 0xFFDA373C : 0x33F6F6F7,
+            borderWidth: 1,
+            radius: 10,
+            padding: [12, 10, 12, 10],
+          },
+          children: [{
+            kind: "input",
+            props: {
+              accessibilityId: NAME_INPUT_AID,
+              width: "fill",
+              value: draft,
+              placeholder: opts.isSticker ? "Sticker name" : "emoji_name",
+              color: 0xFFF6F6F7,
+              placeholderColor: 0xFF949BA4,
+              fontSize: 15,
+              returnKey: "done",
+              on: ["changeText", "submit"],
+            },
+          }],
+        },
+        sheetLabel(errorText || rules, 12, errorText ? 500 : 400, errorText ? 0xFFDA373C : 0xFF949BA4),
+      ];
+
+      if (opts.hasPrefixOption && opts.prefixName !== opts.initialName) {
+        const prefixLabel = "Use " + (opts.isSticker ? opts.prefixName : ":" + opts.prefixName + ":");
+        kids.push({
+          kind: "view",
+          props: { direction: "row", width: "fill", align: "center", gap: 8 },
+          children: [sheetButton(prefixLabel, 0xFF383A40, function () {
+            finish({ action: "confirm", name: opts.prefixName }, true);
+          })],
+        });
+      }
+
+      kids.push({
+        kind: "view",
+        props: { direction: "row", width: "fill", justify: "end", align: "center", gap: 8 },
+        children: [
+          sheetButton("Cancel", 0xFF4E5058, function () {
+            finish({ action: "cancel" }, true);
+          }),
+          sheetButton("Change server", 0xFF4E5058, function () {
+            finish({ action: "change-guild" }, true);
+          }),
+          sheetButton("Clone", 0xFF5865F2, submitDraft),
+        ],
+      });
+
+      return {
+        kind: "view",
+        props: {
+          direction: "column",
+          width: "fill",
+          align: "stretch",
+          gap: 10,
+          padding: [16, 12, 16, 20],
+        },
+        children: kids,
+      };
+    }
+
+    function submitDraft() {
+      const candidate = opts.isSticker ? draft.trim() : draft;
+      const err = opts.isSticker ? validateStickerName(candidate) : validateEmojiName(candidate);
+      if (err) {
+        if (sheet && typeof sheet.update === "function") {
+          try { sheet.update(buildTree(err)); } catch {}
+        }
+        toast(err);
+        return;
+      }
+      finish({ action: "confirm", name: candidate }, true);
+    }
+
+    try {
+      offChange = phoenix.ui.onEvent("changeText", function (ev) {
+        if (!matchesInput(ev)) return;
+        const text = eventText(ev.payload);
+        if (text !== null) draft = text;
+      });
+      offSubmit = phoenix.ui.onEvent("submit", function (ev) {
+        if (!matchesInput(ev)) return;
+        const text = eventText(ev.payload);
+        if (text !== null) draft = text;
+        submitDraft();
+      });
+      sheet = phoenix.ui.openSheet(buildTree(""), {
+        onDismiss() {
+          finish({ action: "cancel" }, false);
+        },
+      });
+      if (!sheet) {
+        finish({ action: "fallback" }, false);
+        return;
+      }
+      activeClose = function () {
+        finish({ action: "cancel" }, true);
+      };
+    } catch (err) {
+      phoenix.log.warn("[expression-cloner] openSheet:", errMsg(err));
+      finish({ action: "fallback" }, true);
+    }
+  });
+}
+
 async function confirmName(opts) {
   const show = function (n) { return opts.isSticker ? '"' + n + '"' : ":" + n + ":"; };
   const summaryLines = [
@@ -960,22 +1150,38 @@ async function confirmName(opts) {
     "Format: " + opts.formatLabel + " (" + formatBytes(opts.byteSize) + " / " + formatBytes(opts.maxBytes) + ")",
   ];
   if (opts.extraNote) summaryLines.push(opts.extraNote);
+  const title = opts.isSticker ? "Confirm Sticker Clone" : "Confirm Emoji Clone";
+  const hasPrefixOption = Boolean(opts.prefixedName && opts.prefixedName !== opts.candidateName);
 
-  if (!isMobile() && typeof phoenix.ui.showFloatingPanel === "function") {
-    const res = await confirmDesktop({
-      title: opts.isSticker ? "Confirm Sticker Clone" : "Confirm Emoji Clone",
+  if (
+    isMobile() &&
+    typeof phoenix.ui.openSheet === "function" &&
+    typeof phoenix.ui.onEvent === "function"
+  ) {
+    const res = await confirmAndroidSheet({
+      title,
       initialName: opts.candidateName,
       isSticker: opts.isSticker,
       summaryLines,
-      hasPrefixOption: Boolean(opts.prefixedName && opts.prefixedName !== opts.candidateName),
+      hasPrefixOption,
+      prefixName: opts.prefixedName || opts.candidateName,
+    });
+    if (res.action !== "fallback") return res;
+  } else if (!isMobile() && typeof phoenix.ui.showFloatingPanel === "function") {
+    const res = await confirmDesktop({
+      title,
+      initialName: opts.candidateName,
+      isSticker: opts.isSticker,
+      summaryLines,
+      hasPrefixOption,
       prefixName: opts.prefixedName || opts.candidateName,
     });
     if (res.action !== "fallback") return res;
   }
 
-  // Android/iOS has no inline text-input modal for JS plugins, so confirm via native choose sheet.
+  // Fallback for iOS or builds without openSheet/showFloatingPanel.
   const choices = [{ label: "Clone as " + show(opts.candidateName), result: { action: "confirm", name: opts.candidateName } }];
-  if (opts.prefixedName && opts.prefixedName !== opts.candidateName) {
+  if (hasPrefixOption) {
     choices.push({ label: "Clone with prefix as " + show(opts.prefixedName), result: { action: "confirm", name: opts.prefixedName } });
   }
   if (opts.customName && opts.customName !== opts.candidateName && opts.customName !== opts.prefixedName) {
@@ -985,8 +1191,8 @@ async function confirmName(opts) {
   choices.push({ label: "Cancel", danger: true, result: { action: "cancel" } });
 
   const idx = await phoenix.ui.choose({
-    title: opts.isSticker ? "Confirm Sticker Clone" : "Confirm Emoji Clone",
-    message: summaryLines.join("\n") + '\n\nTip: set "Custom name override" in plugin settings to use another name on Android.',
+    title,
+    message: summaryLines.join("\n") + '\n\nTip: set "Custom name override" in plugin settings to use another name here.',
     options: choices.map(function (c) {
       return c.danger ? { label: c.label, danger: true } : { label: c.label };
     }),

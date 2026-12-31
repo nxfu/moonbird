@@ -116,6 +116,8 @@ function createHarness(opts = {}) {
     settingValues: {},
     chooseCalls: [],
     panelCalls: [],
+    sheetCalls: [],
+    eventHandlers: [],
     fetchCalls: [],
     discordCalls: [],
     removedCount: 0,
@@ -223,6 +225,39 @@ function createHarness(opts = {}) {
               }
               return handle;
             },
+      onEvent:
+        opts.onEvent !== undefined
+          ? opts.onEvent
+          : function (event, handler, options) {
+              const entry = { event, handler, options };
+              rec.eventHandlers.push(entry);
+              return remover(rec.eventHandlers, entry);
+            },
+      openSheet:
+        opts.openSheet !== undefined
+          ? opts.openSheet
+          : opts.onSheetOpen
+          ? function (view, options) {
+              const sheet = {
+                tree: view,
+                options,
+                updates: [],
+                closed: false,
+              };
+              rec.sheetCalls.push(sheet);
+              const handle = () => {
+                if (sheet.closed) return;
+                sheet.closed = true;
+                rec.removedCount++;
+              };
+              handle.update = (nextTree) => {
+                sheet.tree = nextTree;
+                sheet.updates.push(nextTree);
+              };
+              opts.onSheetOpen(sheet, handle);
+              return handle;
+            }
+          : undefined,
       openPage() {
         throw new Error("openPage should not be called directly");
       },
@@ -285,6 +320,11 @@ function createHarness(opts = {}) {
       assert.ok(a, `expected action "${label}" to be registered`);
       return a;
     },
+    emitViewEvent(event, ev) {
+      for (const entry of [...rec.eventHandlers]) {
+        if (entry.event === event) entry.handler(ev);
+      }
+    },
     async waitForIdle() {
       for (let i = 0; i < 40; i++) {
         await new Promise((r) => setImmediate(r));
@@ -311,7 +351,7 @@ test("header banner declares exact minimal Sunbird metadata and permissions", ()
   assert.ok(tags.description && tags.description.length > 10);
   assert.match(tags.version, /^\d+\.\d+\.\d+$/);
   assert.ok(tags.author);
-  assert.equal(tags.permissions, "discord http");
+  assert.equal(tags.permissions, "discord http hooks");
 });
 
 test("registers Android-compatible message actions with sync visible() and required onPress()", () => {
@@ -1019,5 +1059,261 @@ test("clones sticker from CDN markdown link with fallback extension and rejects 
   assert.equal(h2.rec.fetchCalls.length, 0);
   assert.match(h2.rec.notifications[0].body, /Lottie/i);
 });
+
+function findMountNode(node, predicate) {
+  if (!node || typeof node !== "object") return null;
+  if (predicate(node)) return node;
+  if (Array.isArray(node.children)) {
+    for (const child of node.children) {
+      const hit = findMountNode(child, predicate);
+      if (hit) return hit;
+    }
+  }
+  return null;
+}
+
+function findSheetButton(tree, label) {
+  return findMountNode(tree, (n) => n.props && n.props.role === "button" && n.props.accessibilityLabel === label);
+}
+
+test("Android openSheet lets user rename emoji inline via changeText/submit and ignores Discord composer events", async () => {
+  const png = makePngBytes({ animated: false });
+  const mountedId = 0x58000010;
+  let activeSheet = null;
+  let h;
+
+  h = createHarness({
+    platform: "android",
+    chooseQueue: [0], // pick guild
+    fetch: async () => makeResponse(200, png, "image/png"),
+    discordGet: async (urlPath) => {
+      if (urlPath === "/users/@me/guilds") return makeResponse(200, [{ id: "1", name: "G", owner: true, permissions: "0" }]);
+      if (urlPath === "/guilds/1") {
+        return makeResponse(200, {
+          id: "1",
+          name: "G",
+          premium_tier: 0,
+          features: [],
+          emojis: [{ id: "9", name: "wave", animated: false }],
+          stickers: [],
+        });
+      }
+      throw new Error("unexpected GET " + urlPath);
+    },
+    onSheetOpen(sheet) {
+      activeSheet = sheet;
+      setImmediate(() => {
+        const input = findMountNode(sheet.tree, (n) => n.kind === "input");
+        assert.ok(input);
+        assert.equal(input.props.value, "wave_2");
+        assert.deepEqual(Array.from(input.props.on), ["changeText", "submit"]);
+
+        // Discord composer event (node < 0x58000000, non-matching aid) must be ignored.
+        h.emitViewEvent("changeText", { node: 42, accessibilityId: "chat.input", payload: { text: "unrelated_chat" } });
+        // Mounted node event with object payload ({ text }) and null accessibilityId (mirror omits mounted aids).
+        h.emitViewEvent("changeText", { node: mountedId, accessibilityId: null, payload: { text: "temp_name" } });
+        // Mounted node event with bare string payload.
+        h.emitViewEvent("changeText", { node: mountedId, accessibilityId: null, payload: "cool_wave" });
+        // Typing must not call sheet.update (avoids resetting Android EditText cursor/focus).
+        assert.equal(sheet.updates.length, 0);
+
+        findSheetButton(sheet.tree, "Clone").onPress();
+      });
+    },
+  });
+
+  h.getAction("Clone Emoji").onPress({ message: { content: "<:wave:123456>" } });
+  await h.waitForIdle();
+
+  assert.equal(h.rec.sheetCalls.length, 1);
+  assert.strictEqual(activeSheet.closed, true);
+  assert.equal(h.rec.eventHandlers.length, 0);
+  const post = h.rec.discordCalls.find((c) => c.method === "POST");
+  assert.equal(post.path, "/guilds/1/emojis");
+  assert.equal(post.body.name, "cool_wave");
+
+  // Also verify keyboard submit event with payload text works for stickers and trims spaces.
+  const apng = makePngBytes({ animated: true });
+  let postedSticker = null;
+  const h2 = createHarness({
+    platform: "android",
+    chooseQueue: [0],
+    fetch: async () => makeResponse(200, apng, "image/png"),
+    discordGet: async (urlPath) => {
+      if (urlPath === "/stickers/777") return makeResponse(200, { id: "777", name: "Old", description: "", tags: "hi", format_type: 2 });
+      if (urlPath === "/users/@me/guilds") return makeResponse(200, [{ id: "1", name: "G", owner: true, permissions: "0" }]);
+      if (urlPath === "/guilds/1") return makeResponse(200, { id: "1", name: "G", premium_tier: 0, features: [], emojis: [], stickers: [] });
+      throw new Error("unexpected GET " + urlPath);
+    },
+    discordPost: async (urlPath, body, init) => {
+      postedSticker = { urlPath, body, init };
+      return makeResponse(201, { id: "888" });
+    },
+    onSheetOpen(sheet) {
+      setImmediate(() => {
+        h2.emitViewEvent("submit", {
+          node: 10,
+          accessibilityId: "moonbird-expression-name-input",
+          payload: { text: "  Renamed Sticker  " },
+        });
+      });
+    },
+  });
+
+  h2.getAction("Clone Sticker").onPress({ message: { sticker_items: [{ id: "777", name: "Old", format_type: 2 }] } });
+  await h2.waitForIdle();
+
+  assert.ok(postedSticker);
+  const parts = parseMultipart(postedSticker.body, postedSticker.init.headers["Content-Type"]);
+  assert.equal(parts.find((p) => p.name === "name").text, "Renamed Sticker");
+  assert.equal(h2.rec.eventHandlers.length, 0);
+});
+
+test("Android openSheet redraws inline validation errors preserving draft until valid", async () => {
+  const png = makePngBytes({ animated: false });
+  let h;
+
+  h = createHarness({
+    platform: "android",
+    chooseQueue: [0],
+    fetch: async () => makeResponse(200, png, "image/png"),
+    discordGet: async (urlPath) => {
+      if (urlPath === "/users/@me/guilds") return makeResponse(200, [{ id: "1", name: "G", owner: true, permissions: "0" }]);
+      if (urlPath === "/guilds/1") return makeResponse(200, { id: "1", name: "G", premium_tier: 0, features: [], emojis: [], stickers: [] });
+      throw new Error("unexpected GET " + urlPath);
+    },
+    onSheetOpen(sheet) {
+      setImmediate(() => {
+        h.emitViewEvent("changeText", { node: 0x58000020, accessibilityId: null, payload: "bad name!" });
+        findSheetButton(sheet.tree, "Clone").onPress();
+
+        assert.equal(sheet.updates.length, 1);
+        const inputAfterErr = findMountNode(sheet.tree, (n) => n.kind === "input");
+        assert.equal(inputAfterErr.props.value, "bad name!");
+        const errLabel = findMountNode(
+          sheet.tree,
+          (n) => n.kind === "text" && /letters, digits, and underscores/i.test(n.props.text)
+        );
+        assert.ok(errLabel);
+
+        h.emitViewEvent("changeText", { node: 0x58000020, accessibilityId: null, payload: "good_name" });
+        findSheetButton(sheet.tree, "Clone").onPress();
+      });
+    },
+  });
+
+  h.getAction("Clone Emoji").onPress({ message: { content: "<:start:55>" } });
+  await h.waitForIdle();
+
+  const post = h.rec.discordCalls.find((c) => c.method === "POST");
+  assert.equal(post.body.name, "good_name");
+});
+
+test("Android openSheet handles prefix button, change-guild loop, onDismiss busy reset, and onUnload cleanup", async () => {
+  const png = makePngBytes({ animated: false });
+  let step = 0;
+  let lastSheet = null;
+
+  const h = createHarness({
+    platform: "android",
+    settings: { namePrefix: "mb_" },
+    chooseQueue: [0, 1], // pick G1 first, then G2 after Change server
+    fetch: async () => makeResponse(200, png, "image/png"),
+    discordGet: async (urlPath) => {
+      if (urlPath === "/users/@me/guilds") {
+        return makeResponse(200, [
+          { id: "1", name: "G1", owner: true, permissions: "0" },
+          { id: "2", name: "G2", owner: true, permissions: "0" },
+        ]);
+      }
+      if (urlPath === "/guilds/1" || urlPath === "/guilds/2") {
+        return makeResponse(200, { id: urlPath.slice(-1), name: "G", premium_tier: 0, features: [], emojis: [], stickers: [] });
+      }
+      throw new Error("unexpected GET " + urlPath);
+    },
+    onSheetOpen(sheet) {
+      lastSheet = sheet;
+      step++;
+      setImmediate(() => {
+        if (step === 1) {
+          findSheetButton(sheet.tree, "Change server").onPress();
+        } else if (step === 2) {
+          findSheetButton(sheet.tree, "Use :mb_cat:").onPress();
+        }
+      });
+    },
+  });
+
+  h.getAction("Clone Emoji").onPress({ message: { content: "<:cat:99>" } });
+  await h.waitForIdle();
+
+  assert.equal(step, 2);
+  const post = h.rec.discordCalls.find((c) => c.method === "POST");
+  assert.equal(post.path, "/guilds/2/emojis");
+  assert.equal(post.body.name, "mb_cat");
+  assert.strictEqual(lastSheet.closed, true);
+
+  // onDismiss must clear busy guard and unregister listeners.
+  let openCount = 0;
+  let dismissedSheet = null;
+  const h2 = createHarness({
+    platform: "android",
+    chooseQueue: [0, 0],
+    fetch: async () => makeResponse(200, png, "image/png"),
+    discordGet: async (urlPath) => {
+      if (urlPath === "/users/@me/guilds") return makeResponse(200, [{ id: "1", name: "G", owner: true, permissions: "0" }]);
+      if (urlPath === "/guilds/1") return makeResponse(200, { id: "1", name: "G", premium_tier: 0, features: [], emojis: [], stickers: [] });
+      throw new Error("unexpected GET " + urlPath);
+    },
+    onSheetOpen(sheet) {
+      openCount++;
+      dismissedSheet = sheet;
+      if (openCount === 1) {
+        setImmediate(() => sheet.options.onDismiss());
+      }
+    },
+  });
+
+  h2.getAction("Clone Emoji").onPress({ message: { content: "<:dd:101>" } });
+  await h2.waitForIdle();
+  assert.equal(h2.rec.eventHandlers.length, 0);
+
+  // Second run must open cleanly (not blocked by isBusy), then onUnload closes sheet & removes listeners.
+  h2.getAction("Clone Emoji").onPress({ message: { content: "<:dd:101>" } });
+  await h2.waitForIdle();
+  assert.equal(openCount, 2);
+  assert.equal(h2.rec.eventHandlers.length, 2);
+  for (const fn of h2.rec.unloads) fn();
+  assert.strictEqual(dismissedSheet.closed, true);
+  assert.equal(h2.rec.eventHandlers.length, 0);
+});
+
+test("Android falls back to choose() when openSheet throws or returns null", async () => {
+  const png = makePngBytes({ animated: false });
+  for (const openSheet of [
+    () => { throw new Error("sheet unsupported"); },
+    () => null,
+  ]) {
+    const h = createHarness({
+      platform: "android",
+      chooseQueue: [0, 0],
+      openSheet,
+      fetch: async () => makeResponse(200, png, "image/png"),
+      discordGet: async (urlPath) => {
+        if (urlPath === "/users/@me/guilds") return makeResponse(200, [{ id: "1", name: "G", owner: true, permissions: "0" }]);
+        if (urlPath === "/guilds/1") return makeResponse(200, { id: "1", name: "G", premium_tier: 0, features: [], emojis: [], stickers: [] });
+        throw new Error("unexpected GET " + urlPath);
+      },
+    });
+
+    h.getAction("Clone Emoji").onPress({ message: { content: "<:fb:202>" } });
+    await h.waitForIdle();
+
+    assert.equal(h.rec.chooseCalls.length, 2);
+    assert.equal(h.rec.eventHandlers.length, 0);
+    assert.equal(h.rec.discordCalls.filter((c) => c.method === "POST").length, 1);
+  }
+});
+
 
 

@@ -2,8 +2,8 @@
 
 Clone custom emojis and stickers from message long-press menus into a server you manage, preserving original animated GIF and APNG files when they fit Discord's limits.
 
-- **Permissions:** `discord`, `http`
-- **Targets:** Android-first, with desktop support (`showFloatingPanel` editable name prompt, fallback to `choose`).
+- **Permissions:** `discord`, `http`, `hooks`
+- **Targets:** Android-first (`openSheet` + `onEvent` inline name editor), with desktop support (`showFloatingPanel`), falling back to `choose` when unavailable.
 
 ## Install
 
@@ -16,9 +16,11 @@ https://raw.githubusercontent.com/nxfu/moonbird/main/plugins/expression-cloner/e
 ## Notes
 
 - Conditional `Clone Emoji` and `Clone Sticker` actions are added to the message long-press menu (`phoenix.ui.addMessageAction`).
+- Detects native emoji/sticker items, CDN/media/embed/proxy links, reactions, and forwarded messages.
 - Individual sticker / expression-picker context menus are not exposed by current Sunbird builds.
 - Lottie stickers (`format_type === 3`) are excluded.
-- On Android/iOS, Sunbird has no inline text-input dialog for JS plugins, so name confirmation uses the native `choose` sheet with optional `Name prefix` and `Custom name override` settings.
+- On Android, name confirmation opens a native bottom sheet (`phoenix.ui.openSheet`) with an inline text input powered by `phoenix.ui.onEvent("changeText" | "submit")` (`hooks` permission). Inline validation errors redraw the sheet without discarding the typed name.
+- On iOS or older runtimes without `openSheet` / `showFloatingPanel`, it falls back to the native `choose` sheet with optional `Name prefix` and `Custom name override` settings.
 
 ## Tests
 
@@ -26,4 +28,4 @@ https://raw.githubusercontent.com/nxfu/moonbird/main/plugins/expression-cloner/e
 node --test expression-cloner.test.cjs
 ```
 
-Tests run in a mocked Node.js `vm` sandbox without Web APIs missing in QuickJS. Live uploads on Android/Desktop Discord Phoenix require testing in the client itself.
+Tests run in a mocked Node.js `vm` sandbox without Web APIs missing in QuickJS. Live uploads and Android `openSheet` `EditText` focus/typing/keyboard submit behavior still require testing in Discord Phoenix itself.

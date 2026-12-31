@@ -14,7 +14,7 @@ https://raw.githubusercontent.com/nxfu/moonbird/main/plugins.json
 
 | Plugin | Description | Permissions | File |
 | --- | --- | --- | --- |
-| [`expression-cloner`](./plugins/expression-cloner) | Clone custom emojis and stickers (preserving animated GIF/APNG) from message menus | `discord`, `http` | [`expression-cloner.js`](./plugins/expression-cloner/expression-cloner.js) |
+| [`expression-cloner`](./plugins/expression-cloner) | Clone custom emojis and stickers (preserving animated GIF/APNG) from message menus | `discord`, `http`, `hooks` | [`expression-cloner.js`](./plugins/expression-cloner/expression-cloner.js) |
 
 ## Structure
 
