@@ -5,6 +5,6 @@
     "description": "Clone custom emojis, stickers, and embedded GIFs from message menus.",
     "format": "js",
     "url": "https://raw.githubusercontent.com/nxfu/moonbird/main/plugins/expression-cloner/expression-cloner.js",
-    "sha256": "cdb724152ee574d88236332e44b315eae92ba359427ef4a43ecb418445041ffe"
+    "sha256": "478f911a52e3187640caeb0b1a2728910f6b7f41b6744e40a8bdfcbaceed3e59"
   }
 ]

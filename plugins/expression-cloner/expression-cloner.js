@@ -1,5 +1,5 @@
-// @description Clone custom emojis and stickers from message menus, preserving animated GIF/APNG.
-// @version 1.1.0
+// @description Clone custom emojis, stickers, and embedded GIFs from message menus.
+// @version 1.2.0
 // @author nxfu
 // @permissions discord http hooks
 
