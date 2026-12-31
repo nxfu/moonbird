@@ -20,6 +20,7 @@ https://raw.githubusercontent.com/nxfu/moonbird/main/plugins/expression-cloner/e
 - For `gifv` embeds, Discord sometimes only exposes an MP4/WebM video and a static PNG/WebP thumbnail rather than a downloadable `.gif`; Discord's emoji/sticker APIs reject MP4/WebM/WebP and there is no in-plugin video-to-GIF transcoder. Oversized GIFs (>256 KiB for emojis / >512 KiB for stickers) and static-only previews are reported clearly.
 - Individual sticker / expression-picker context menus are not exposed by current Sunbird builds.
 - Lottie stickers (`format_type === 3`) are excluded.
+- On Android, the server picker opens a native bottom sheet (`phoenix.ui.openSheet`) showing server icons (with initials fallback), stars for preferred/last-used servers, and cached slot badges, falling back to `choose` when unavailable.
 - On Android, name confirmation opens a native bottom sheet (`phoenix.ui.openSheet`) with an inline text input powered by `phoenix.ui.onEvent("changeText" | "submit")` (`hooks` permission). Inline validation errors redraw the sheet without discarding the typed name.
 - On iOS or older runtimes without `openSheet` / `showFloatingPanel`, it falls back to the native `choose` sheet with optional `Name prefix` and `Custom name override` settings.
 

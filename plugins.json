@@ -1,10 +1,10 @@
 [
   {
     "name": "expression-cloner",
-    "version": "1.2.0",
+    "version": "1.3.0",
     "description": "Clone custom emojis, stickers, and embedded GIFs from message menus.",
     "format": "js",
     "url": "https://raw.githubusercontent.com/nxfu/moonbird/main/plugins/expression-cloner/expression-cloner.js",
-    "sha256": "478f911a52e3187640caeb0b1a2728910f6b7f41b6744e40a8bdfcbaceed3e59"
+    "sha256": "cc02b7e992fff8eb7431e815c57ad166195dba06d15af1916070f4b9500c42b3"
   }
 ]

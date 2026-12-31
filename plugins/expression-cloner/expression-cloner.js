@@ -1,5 +1,5 @@
 // @description Clone custom emojis, stickers, and embedded GIFs from message menus.
-// @version 1.2.0
+// @version 1.3.0
 // @author nxfu
 // @permissions discord http hooks
 
@@ -595,6 +595,8 @@ function collectEmbedMediaCandidates(embed) {
   let hasVideoUrl = false;
   const fields = [embed.image, embed.thumbnail, embed.video];
 
+  const isGifv = typeof embed.type === "string" && embed.type.toLowerCase() === "gifv";
+
   for (let i = 0; i < fields.length; i++) {
     const f = fields[i];
     if (!f || typeof f !== "object") continue;
@@ -611,7 +613,14 @@ function collectEmbedMediaCandidates(embed) {
       if (isGifUrl(url)) {
         addCandidate(ranked, seen, url, isProxy ? 1 : 0);
       } else if (i < 2 && (isImageUrl(url) || isProxy)) {
-        addCandidate(ranked, seen, url, 2);
+        if (isGifv) {
+          if (isProxy && /([?&]format=)webp(?:&|$)/i.test(url)) {
+            addCandidate(ranked, seen, url.replace(/([?&]format=)webp(?=&|$)/i, "$1gif"), 2);
+          } else if (/\.webp(?=[?#]|$)/i.test(url)) {
+            addCandidate(ranked, seen, url.replace(/\.webp(?=[?#]|$)/i, ".gif"), isProxy ? 2 : 1);
+          }
+        }
+        addCandidate(ranked, seen, url, 3);
       }
     }
   }
@@ -1125,7 +1134,13 @@ async function fetchEligibleGuilds() {
     const owner = g.owner === true;
     const perms = g.permissions !== undefined && g.permissions !== null ? String(g.permissions) : "0";
     if (!canCreateExpressions(owner, perms)) continue;
-    eligible.push({ id: String(g.id), name: String(g.name || g.id), owner, permissions: perms });
+    eligible.push({
+      id: String(g.id),
+      name: String(g.name || g.id),
+      icon: typeof g.icon === "string" && g.icon ? g.icon : null,
+      owner,
+      permissions: perms,
+    });
   }
 
   const preferred = (settings.preferredGuildId || "").trim();
@@ -1187,9 +1202,167 @@ function slotBadge(guildId, slotKind) {
   return free > 0 ? " (" + free + " free)" : " (FULL)";
 }
 
+function guildIconUrl(guild) {
+  if (!guild || !guild.icon) return null;
+  const ext = guild.icon.indexOf("a_") === 0 ? "gif" : "png";
+  return "https://cdn.discordapp.com/icons/" + guild.id + "/" + guild.icon + "." + ext + "?size=64";
+}
+
+function guildInitials(name) {
+  const words = String(name || "").trim().split(/\s+/).filter(Boolean);
+  if (words.length === 0) return "?";
+  if (words.length === 1) return words[0].slice(0, 2);
+  return (words[0][0] || "") + (words[1][0] || "");
+}
+
+function slotBadgeInfo(guildId, slotKind) {
+  const c = slotCache.get(guildId);
+  if (!c || Date.now() - c.at > SLOT_CACHE_TTL_MS) return null;
+  const free = slotKind === "sticker" ? c.stickerFree : slotKind === "animated-emoji" ? c.emojiAnimFree : c.emojiStaticFree;
+  return free > 0 ? { text: free + " free", full: false } : { text: "FULL", full: true };
+}
+
+function pickGuildAndroidSheet(guilds, title, slotKind, preferred, lastUsed) {
+  return new Promise(function (resolve) {
+    let settled = false;
+    let sheet = null;
+
+    function finish(result, close) {
+      if (settled) return;
+      settled = true;
+      activeClose = null;
+      if (close && sheet) {
+        try { sheet(); } catch {}
+      }
+      sheet = null;
+      resolve(result);
+    }
+
+    const rows = [];
+    for (let i = 0; i < guilds.length; i++) {
+      const g = guilds[i];
+      if (i > 0) {
+        rows.push({
+          kind: "view",
+          props: { width: "fill", height: 1, background: 0x1FFFFFFF },
+        });
+      }
+      const iconUrl = guildIconUrl(g);
+      const star = g.id === preferred || g.id === lastUsed ? "★ " : "";
+      const badge = slotBadgeInfo(g.id, slotKind);
+      const avatar = {
+        kind: "view",
+        props: {
+          width: 36,
+          height: 36,
+          radius: 18,
+          clip: true,
+          background: 0xFF383A40,
+          align: "center",
+          justify: "center",
+        },
+        children: [iconUrl
+          ? {
+              kind: "image",
+              props: {
+                uri: iconUrl,
+                width: 36,
+                height: 36,
+                radius: 18,
+                scale: "fit",
+              },
+            }
+          : sheetLabel(guildInitials(g.name), 13, 600, 0xFFF6F6F7)],
+      };
+
+      const rowKids = [
+        avatar,
+        {
+          kind: "view",
+          props: { flex: 1, shrink: 1, justify: "center" },
+          children: [{
+            kind: "text",
+            props: {
+              text: star + g.name,
+              color: 0xFFF6F6F7,
+              fontSize: 15,
+              fontWeight: 500,
+              lineHeight: 20,
+              maxLines: 1,
+              ellipsize: "tail",
+            },
+          }],
+        },
+      ];
+      if (badge) {
+        rowKids.push(sheetLabel(badge.text, 12, 600, badge.full ? 0xFFDA373C : 0xFF23A55A));
+      }
+
+      rows.push({
+        kind: "view",
+        props: {
+          direction: "row",
+          width: "fill",
+          align: "center",
+          gap: 12,
+          padding: [14, 10, 14, 10],
+          role: "button",
+          accessibilityLabel: star + g.name + (badge ? " (" + badge.text + ")" : ""),
+        },
+        children: rowKids,
+        onPress: function () { finish(g, true); },
+      });
+    }
+
+    const tree = {
+      kind: "view",
+      props: {
+        direction: "column",
+        width: "fill",
+        align: "stretch",
+        gap: 12,
+        padding: [16, 12, 16, 20],
+      },
+      children: [
+        sheetLabel(title, 18, 700, 0xFFF6F6F7),
+        {
+          kind: "view",
+          props: {
+            direction: "column",
+            width: "fill",
+            align: "stretch",
+            background: 0xFF2B2D31,
+            radius: 14,
+            clip: true,
+          },
+          children: rows,
+        },
+      ],
+    };
+
+    try {
+      sheet = phoenix.ui.openSheet(tree, {
+        onDismiss() { finish(null, false); },
+      });
+      if (!sheet) {
+        finish("fallback", false);
+        return;
+      }
+      activeClose = function () { finish(null, true); };
+    } catch (err) {
+      phoenix.log.warn("[expression-cloner] guild picker openSheet:", errMsg(err));
+      finish("fallback", true);
+    }
+  });
+}
+
 async function pickGuild(guilds, title, slotKind) {
   const preferred = (settings.preferredGuildId || "").trim();
   const lastUsed = String(phoenix.storage.get(STORAGE_LAST_GUILD) || "").trim();
+  if (isMobile() && typeof phoenix.ui.openSheet === "function") {
+    const picked = await pickGuildAndroidSheet(guilds, title, slotKind, preferred, lastUsed);
+    if (picked !== "fallback") return picked;
+  }
   const options = guilds.map(function (g) {
     const star = g.id === preferred || g.id === lastUsed ? "★ " : "";
     return { label: star + g.name + slotBadge(g.id, slotKind) };
